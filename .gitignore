@@ -280,4 +280,44 @@ extract_full_segments.py
 md_files
 
 
-results/v12_150s_vi_metrics.csv
+
+frequency data 2017-2022/
+plots/
+event_segments_full.zip
+*.tex
+
+
+methodology_results.tex.bak
+make_underover_fig.py
+make_pair_fig.py
+make_disturbance_simple.py
+make_case_figs.py
+extract_segments_multi.py
+fix_onsets.py
+results/yearly_distribution_stats.csv
+results/time_to_nadir.py
+results/virtual_inertia_evolution.py
+results/time_to_nadir.csv
+results/time_to_nadir_sorted.csv
+results/severity_evolution.py
+results/seasonality_eda.py
+results/seasonality_eda.py
+results/plot_injection_scatter.py
+results/pillar_metrics.csv
+results/monthly_deviation.py
+results/monthly_deviation.csv
+results/inertia_evolution.py
+results/hd_seasonality.py
+results/eda_months_cache.pkl
+results/distribution_eda.py
+results/deviation_plots.py
+results/analysis_plots.py
+results/activation_summary.csv
+
+
+
+hd_pipeline/eda_plots.py
+hd_pipeline/hd_results_all.csv.bak
+ai_models/ai_models_PINN_latest_2.BACKUP_2026-06-29.py
+ai_models/ai_models_PINN_LAMD1p1_recover.py
+initial_data

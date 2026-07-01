@@ -17,14 +17,13 @@ import torch
 import torch.nn as nn
 
 from scipy.signal import savgol_filter
-from scipy.stats import t as _t_dist
 from sklearn.preprocessing import StandardScaler
 
 
 ####################### PATHS #######################
 
 ROOT = Path(__file__).parent.parent
-CSV_PATH = ROOT / "hd_pipeline" / "hd_results_2016.csv"
+CSV_PATH = ROOT / "hd_pipeline" / "hd_results_all.csv"
 SEG_DIR  = ROOT / "event_segments_full"
 PLOT_DIR = ROOT / "plots"
 RES_DIR  = ROOT / "results"
@@ -36,15 +35,16 @@ RES_DIR.mkdir(exist_ok=True)
 DT        = 0.1   # PMU sampling interval [s]
 HV_MAX    = 2.0   # maximum virtual inertia injection [s]
 DV_MAX    = 1.0   # maximum virtual damping injection [pu]
-LAM_H       = 0.15  # inertia injection cost weight
-LAM_D       = 1.0   # damping injection cost weight (higher than LAM_H — penalises D_v saturation)
+LAM_H     = 0.15
+LAM_D     = 1.4
+LAM_NADIR = 1.0
 SG_WINDOW = 51    # Savitzky-Golay window for RoCoF (5.1 s — matches hd_pipeline.py)
 SG_ORDER  = 3     # Savitzky-Golay polynomial order
 
 
 ####################### TRAINING HYPERPARAMETERS #######################
 
-N_EPOCHS  = 500
+N_EPOCHS  = 700
 LR        = 5e-4
 GRAD_CLIP = 1.0
 SEED      = 42
@@ -86,15 +86,15 @@ def load_data() -> list[dict]:
             "direction": 1.0 if row["direction"] == "over" else -1.0,
             "cause":     row["cause"],
             "H_real":    float(row["H_ref"]),
-            "D_real":    float(row["D_pw_mean"]),
-            "df_train":  seg["df_train"].astype(np.float32),
+            "D_real":    float(row["D_nadir"]),
+            "df_train":  seg["df_train"].astype(np.float32) if "df_train" in seg.files else None,
             "df_full":   seg["df_full"].astype(np.float32)  if hfull else None,
             "t_full":    seg["t_full"].astype(np.float32)   if hfull else None,
         })
 
     print(f"Loaded {len(events)} raw events.")
-    valid   = [ev for ev in events if not np.isnan(ev["H_real"])]
-    dropped = [ev["onset_str"] for ev in events if np.isnan(ev["H_real"])]
+    valid   = [ev for ev in events if not np.isnan(ev["H_real"]) and not np.isnan(ev["D_real"])]
+    dropped = [ev["onset_str"] for ev in events if np.isnan(ev["H_real"]) or np.isnan(ev["D_real"])]
     if dropped:
         print(f"  Dropped {len(dropped)} event(s): {dropped}")
     print(f"  Using {len(valid)} events.\n")
@@ -132,7 +132,7 @@ def build_arrays(events : list[dict] ) -> tuple[np.ndarray, np.ndarray, np.ndarr
 
     print(f"CNN input  : {X_ts_cnn.shape}  (N x 2 x T_PRED  = {T_PRED*DT:.0f} s)")
     print(f"ODE input  : {X_ts_ode.shape}  (N x 2 x T_WIN   = {T_WIN*DT:.0f} s)")
-    print(f"Context    : {X_ctx.shape}  (N x [H_ref, D_pw_mean])")
+    print(f"Context    : {X_ctx.shape}  (N x [H_ref, D_nadir])")
     return X_ts_cnn, X_ts_ode, X_ctx
 
 ####################### MODEL ARCHITECTURE #######################
@@ -148,29 +148,36 @@ def vi_filter_torch(
 ) -> torch.Tensor:
    
     """
-    Differentiable VI filter — Forward Euler discretisation of the
-    transfer-function ODE  G(s) = Δf_stab / Δf_raw.
+    Differentiable VI filter — Forward Euler ODE with injection starting
+    at T_PRED (t=2 s after onset).
 
-    ΔP cancels in G(s), so no power measurement is needed:
+    For t < T_PRED: natural response (H_real, D_real only).
+    For t >= T_PRED: injected response (H_real+H_v, D_real+D_v).
 
-        2·H_eff · dΔf_stab/dt = 2·H_real · dΔf_raw/dt
-                                + D_real  · Δf_raw
-                                - D_eff   · Δf_stab
-
-    Δf_raw and its derivative (RoCoF, channel 1 of the input) drive the ODE.
-    Gradients flow back through every timestep to the CNN weights.
+    Gradients flow back through timesteps T_PRED..T to the CNN weights.
     """
 
-    H_eff = (H_real + H_v).clamp(min=0.1)
-    D_eff = (D_real + D_v).clamp(min=0.0)
-    inv_2H = 1.0 / (2.0 * H_eff)
+    # Natural parameters (first 2 s — no injection active yet)
+    inv_2H_nat = 1.0 / (2.0 * H_real.clamp(min=0.1))
+    D_eff_nat  = D_real.clamp(min=0.0)
+
+    # Injected parameters (from t=2 s onward)
+    H_eff_inj  = (H_real + H_v).clamp(min=0.1)
+    D_eff_inj  = (D_real + D_v).clamp(min=0.0)
+    inv_2H_inj = 1.0 / (2.0 * H_eff_inj)
 
     stab = [df_raw[:, 0:1]]
     for t in range(1, df_raw.shape[1]):
-        rhs  = (2.0 * H_real[:, None] * rocof_raw[:, t:t+1]
-                + D_real[:, None] * df_raw[:, t:t+1]
-                - D_eff[:, None]  * stab[-1])
-        stab.append(stab[-1] + DT * rhs * inv_2H[:, None])
+        if t < T_PRED:
+            inv_2H = inv_2H_nat[:, None]
+            D_eff  = D_eff_nat[:, None]
+        else:
+            inv_2H = inv_2H_inj[:, None]
+            D_eff  = D_eff_inj[:, None]
+        rhs = (2.0 * H_real[:, None] * rocof_raw[:, t:t+1]
+               + D_real[:, None] * df_raw[:, t:t+1]
+               - D_eff * stab[-1])
+        stab.append(stab[-1] + DT * rhs * inv_2H)
 
     return torch.cat(stab, dim=1)
 
@@ -233,7 +240,7 @@ class PI_CNN(nn.Module):
         emb = self.gap(cnn_feat).squeeze(-1)    # (B, 16)
         # 3. Feature fusion (CNN + context)
         fused = torch.cat([emb, x_ctx], dim=1)  # (B, 18)
-        # 4. MLP prediction 
+        # 4. MLP prediction
         out = self.mlp(fused)            # (B, 2)
         # 5. Scale to physical range
         return out[:, 0] * HV_MAX, out[:, 1] * DV_MAX
@@ -244,18 +251,19 @@ class PI_CNN(nn.Module):
 def physics_loss(
     df_stab: torch.Tensor,
     H_v: torch.Tensor,
-    D_v: torch.Tensor, 
+    D_v: torch.Tensor,
 ) -> torch.Tensor:
     """
-    ISE + injection Cost: 
+    L = ISE  +  nadir penalty  +  injection cost
 
-    L = mean( sum_t( df_stab[t]^2 * dt ) )
-    + mean( LAM_H * H_v/HV_MAX + LAM_D * D_v/DV_MAX )
-
+    ISE          = mean( sum_t( Δf_stab[t]² · dt ) )          [Hz²·s]
+    nadir_pen    = LAM_NADIR · mean( max_t( |Δf_stab(t)| ) )  [Hz]
+    cost         = mean( LAM_H·H_v/HV_MAX + LAM_D·D_v/DV_MAX )
     """
-    ise = (df_stab**2).sum(dim=1).mean() *DT
-    cost= (LAM_H * H_v / HV_MAX + LAM_D * D_v / DV_MAX).mean() # regularization term; minimum injection that still stabilizes well.
-    return ise + cost 
+    ise       = (df_stab ** 2).sum(dim=1).mean() * DT
+    nadir_pen = LAM_NADIR * df_stab.abs().amax(dim=1).mean()
+    cost      = (LAM_H * H_v / HV_MAX + LAM_D * D_v / DV_MAX).mean()
+    return ise + nadir_pen + cost
 
 ####################### 4. TRAINING (LOOCV) #########################
 
@@ -283,7 +291,8 @@ def run_loocv(
     N           = len(events)
     p_Hv        = np.zeros(N)
     p_Dv        = np.zeros(N)
-    loss_curves = []   
+    loss_curves = []
+    decomp      = dict(ise=[], nadir=[], cost=[])
 
     for i in range (N):
         tr = np.ones(N, dtype=bool); tr[i] = False 
@@ -320,7 +329,7 @@ def run_loocv(
         fold_losses = []
         for _ in range(N_EPOCHS):
             model.train()
-            opt.zero_grad() # Reset the gradients of all optimized torch.Tensor
+            opt.zero_grad()
             H_v, D_v = model(ts_tr_t, ctx_tr_t)
             df_stab  = vi_filter_torch(df_raw_t, rocof_raw_t, H_real_t, D_real_t, H_v, D_v)
             loss     = physics_loss(df_stab, H_v, D_v)
@@ -334,12 +343,35 @@ def run_loocv(
         model.eval()
         with torch.no_grad():
             Hv_te, Dv_te = model(ts_te_t, ctx_te_t)
+            # decompose loss on training fold at convergence
+            H_v_tr, D_v_tr = model(ts_tr_t, ctx_tr_t)
+            df_stab_tr = vi_filter_torch(df_raw_t, rocof_raw_t, H_real_t, D_real_t, H_v_tr, D_v_tr)
+            ise_f   = float((df_stab_tr**2).sum(dim=1).mean() * DT)
+            nadir_f = float(LAM_NADIR * df_stab_tr.abs().amax(dim=1).mean())
+            cost_f  = float((LAM_H * H_v_tr / HV_MAX + LAM_D * D_v_tr / DV_MAX).mean())
+            total_f = ise_f + nadir_f + cost_f
+
         p_Hv[i] = float(Hv_te[0].clamp(0, HV_MAX))
         p_Dv[i] = float(Dv_te[0].clamp(0, DV_MAX))
+        decomp["ise"].append(ise_f)
+        decomp["nadir"].append(nadir_f)
+        decomp["cost"].append(cost_f)
 
         if (i + 1) % 5 == 0 or i == N - 1:
-            print(f"  fold {i+1:2d}/{N}  loss={fold_losses[-1]:.5f}"
-                  f"  Hv={p_Hv[i]:.3f}s  Dv={p_Dv[i]:.3f}pu")
+            print(f"  fold {i+1:2d}/{N}  Hv={p_Hv[i]:.3f}s  Dv={p_Dv[i]:.3f}pu"
+                  f"  | ISE={ise_f:.3f} ({ise_f/total_f*100:.0f}%)"
+                  f"  nadir={nadir_f:.3f} ({nadir_f/total_f*100:.0f}%)"
+                  f"  cost={cost_f:.3f} ({cost_f/total_f*100:.0f}%)")
+
+    ise_m   = np.mean(decomp["ise"])
+    nadir_m = np.mean(decomp["nadir"])
+    cost_m  = np.mean(decomp["cost"])
+    total_m = ise_m + nadir_m + cost_m
+    print(f"\n  --- Loss decomposition (mean across all folds) ---")
+    print(f"  ISE        : {ise_m:.4f}  ({ise_m/total_m*100:.1f}%)")
+    print(f"  Nadir pen  : {nadir_m:.4f}  ({nadir_m/total_m*100:.1f}%)")
+    print(f"  Inj. cost  : {cost_m:.4f}  ({cost_m/total_m*100:.1f}%)")
+    print(f"  Total      : {total_m:.4f}")
 
     return dict(p_Hv=p_Hv, p_Dv=p_Dv, loss_curves=loss_curves)
 
@@ -360,13 +392,17 @@ def apply_vi_filter_np(
                                   - D_eff   · Δf_stab
 
     """
-    H_eff = max(H_real + H_v, 0.1)
-    D_eff = max(D_real + D_v, 0.0)
+    H_eff_nat = max(H_real,        0.1)
+    D_eff_nat = max(D_real,        0.0)
+    H_eff_inj = max(H_real + H_v,  0.1)
+    D_eff_inj = max(D_real + D_v,  0.0)
     n     = len(t_arr)
     df_st    = np.zeros(n)
     df_st[0] = df_raw[0]
     for k in range(1, n):
-        dt_k     = float(t_arr[k] - t_arr[k - 1])
+        dt_k  = float(t_arr[k] - t_arr[k - 1])
+        H_eff = H_eff_inj if k >= T_PRED else H_eff_nat
+        D_eff = D_eff_inj if k >= T_PRED else D_eff_nat
         rhs      = 2.0*H_real*rocof[k] + D_real*df_raw[k] - D_eff*df_st[k-1]
         df_st[k] = df_st[k-1] + dt_k * rhs / (2.0 * H_eff)
     return df_st.astype(np.float32)
@@ -403,28 +439,20 @@ def evaluate_vi(events: list[dict], res: dict) -> pd.DataFrame:
 #### 2. Percentage improvement 
         nadir_imp_ai  = (nadir_mag_raw - nadir_mag_ai) / nadir_mag_raw * 100
         rocof_imp_ai  = (rocof_mag_raw - rocof_mag_ai) / rocof_mag_raw * 100
-#### 3. ISE (Integral Squared Error): integrates the squared frequency deviation over the entire post-disturbance window
-####    It penalises both large deviations and long settling times simultaneously.
-
-        ise_raw  = float(np.sum(df_post ** 2) * DT)
-        ise_stab = float(np.sum(df_ai   ** 2) * DT)
-
-
-
         rows.append(dict(
-            event              = ev["onset_str"],
-            H_real             = round(H_real,  3),
-            D_real             = round(D_real,  3),
-            Hv_pred            = round(Hv_pred, 3),
-            Dv_pred            = round(Dv_pred, 3),
+            event         = ev["onset_str"],
+            cause         = ev["cause"],
+            direction     = "over" if ev["direction"] > 0 else "under",
+            H_real        = round(H_real,  3),
+            D_real        = round(D_real,  3),
+            Hv_pred       = round(Hv_pred, 3),
+            Dv_pred       = round(Dv_pred, 3),
             nadir_raw     = round(nadir_mag_raw, 4),
             nadir_stab    = round(nadir_mag_ai,  4),
             nadir_imp_pct = round(nadir_imp_ai,  1),
             rocof_raw     = round(rocof_mag_raw, 4),
             rocof_stab    = round(rocof_mag_ai,  4),
             rocof_imp_pct = round(rocof_imp_ai,  1),
-            ise_raw            = round(ise_raw,  6),
-            ise_stab           = round(ise_stab, 6),
         ))
 
     df = pd.DataFrame(rows)
@@ -437,24 +465,20 @@ def evaluate_vi(events: list[dict], res: dict) -> pd.DataFrame:
               "nadir_imp_pct", "rocof_imp_pct"]].to_string(index=False))
 
 
-    # ── summary with 95% CI ──────────────────────────────────────────────
-    N      = len(df)
-    t_crit = float(_t_dist.ppf(0.975, df=N - 1))
-
-    def _ci(col: str) -> str:
-        mu  = df[col].mean()
-        sem = df[col].std() / np.sqrt(N)
-        return f"{mu:.1f}% ± {t_crit * sem:.1f}%"
+    # ── summary: mean, std, and range (per-event spread) ─────────────────
+    def _stat(col: str) -> str:
+        return (f"mean={df[col].mean():.1f}%  std={df[col].std():.1f}%  "
+                f"range=[{df[col].min():.1f}, {df[col].max():.1f}]%")
 
     print(f"\n  H_v : mean={res['p_Hv'].mean():.3f} s   std={res['p_Hv'].std():.3f}")
     print(f"  D_v : mean={res['p_Dv'].mean():.3f} pu  std={res['p_Dv'].std():.3f}")
-    print(f"\n  {'Metric':<22} {'AI (adaptive)'}")
-    print(f"  {'-'*22} {'-'*25}")
+    print(f"\n  {'Metric':<22} Summary")
+    print(f"  {'-'*22} {'-'*45}")
     for label, col in [
         ("Nadir improvement",  "nadir_imp_pct"),
         ("RoCoF improvement",  "rocof_imp_pct"),
     ]:
-        print(f"  {label:<22} {_ci(col)}")
+        print(f"  {label:<22} {_stat(col)}")
 
     return df
 
@@ -551,7 +575,7 @@ def plot_vi_stabilisation(events: list[dict], res: dict) -> None:
     ], loc="lower right", fontsize=9, ncol=2)
     fig.suptitle(
         "PI-CNN — Frequency Stabilisation (LOO-CV)\n"
-        "Inputs: Delta_f(t), RoCoF(t), H_ref, D_pw_mean  |  "
+        "Inputs: Delta_f(t), RoCoF(t), H_ref, D_nadir  |  "
         "Loss: differentiable swing-equation ODE",
         fontsize=10, fontweight="bold",
     )
@@ -575,9 +599,9 @@ def plot_diagnostics(df: pd.DataFrame) -> None:
                     s=90, edgecolors="white", linewidths=0.8, zorder=3)
     cbar = plt.colorbar(sc, ax=ax)
     cbar.set_label("Nadir improvement [%]", fontsize=9)
-    ax.set_xlabel("H_v predicted [s]", fontsize=10)
-    ax.set_ylabel("D_v predicted [pu]", fontsize=10)
-    ax.set_title("H_v / D_v joint injection space\n(colour = nadir improvement %)",
+    ax.set_xlabel("$H_v$ predicted [s]", fontsize=10)
+    ax.set_ylabel("$D_v$ predicted [pu]", fontsize=10)
+    ax.set_title("$H_v$ / $D_v$ joint injection space\n(colour = nadir improvement %)",
                  fontsize=10, fontweight="bold")
     ax.grid(True, alpha=0.3)
     plt.tight_layout()
@@ -585,6 +609,10 @@ def plot_diagnostics(df: pd.DataFrame) -> None:
     plt.savefig(p, dpi=150, bbox_inches="tight")
     plt.close()
     print(f"  Saved: {p}")
+
+
+
+
 
 
 
@@ -613,3 +641,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
